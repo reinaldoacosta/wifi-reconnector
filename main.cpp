@@ -150,6 +150,7 @@ wstring ErrMsg(DWORD code) {
 std::string ToUtf8(const wstring& s) {
     if (s.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
     std::string r(n, '\0');
     WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), &r[0], n, nullptr, nullptr);
     return r;
@@ -272,7 +273,12 @@ HICON LoadPngIcon(int resId, int size) {
     if (!data || !len) return nullptr;
     HGLOBAL buf = GlobalAlloc(GMEM_MOVEABLE, len);
     if (!buf) return nullptr;
-    memcpy(GlobalLock(buf), data, len);
+    void* locked = GlobalLock(buf);
+    if (!locked) {
+        GlobalFree(buf);
+        return nullptr;
+    }
+    memcpy(locked, data, len);
     GlobalUnlock(buf);
     IStream* stream = nullptr;
     HICON icon = nullptr;
@@ -524,19 +530,37 @@ bool InterfaceHasInternet(const GUID& guid) {
     return InternetGetConnectedState(nullptr, 0) != FALSE; // fallback: global state
 }
 
+void ClearSecret(wstring& s) {
+    if (!s.empty()) {
+        SecureZeroMemory(&s[0], s.size() * sizeof(wchar_t));
+        s.clear();
+    }
+}
+
 // ---------------------------------------------------------------- profiles
-wstring BuildProfileXml(const wstring& ssid, const wstring& key, bool hidden, bool open) {
+wstring BuildProfileXml(const wstring& ssid, const wstring& key, bool hidden, bool open,
+                        DOT11_AUTH_ALGORITHM auth = DOT11_AUTH_ALGO_RSNA_PSK) {
+    wstring authStr = L"WPA2PSK";
+    wstring encStr = L"AES";
+    if (open) {
+        authStr = L"open";
+        encStr = L"none";
+    } else if (auth == DOT11_AUTH_ALGO_WPA_PSK) {
+        authStr = L"WPAPSK";
+        encStr = L"TKIP";
+    } else if (auth == 9) { // DOT11_AUTH_ALGO_WPA3_SAE
+        authStr = L"WPA3SAE";
+        encStr = L"AES";
+    }
     wstring xml = L"<?xml version=\"1.0\"?>\n"
         L"<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\n"
         L"<name>" + XmlEscape(ssid) + L"</name>\n<SSIDConfig>\n<SSID>\n<name>" +
         XmlEscape(ssid) + L"</name>\n</SSID>\n";
     if (hidden) xml += L"<nonBroadcast>true</nonBroadcast>\n";
     xml += L"</SSIDConfig>\n<connectionType>ESS</connectionType>\n<connectionMode>auto</connectionMode>\n"
-           L"<MSM>\n<security>\n<authEncryption>\n<authentication>";
-    xml += open ? L"open" : L"WPA2PSK";
-    xml += L"</authentication>\n<encryption>";
-    xml += open ? L"none" : L"AES";
-    xml += L"</encryption>\n<useOneX>false</useOneX>\n</authEncryption>\n";
+           L"<MSM>\n<security>\n<authEncryption>\n<authentication>" + authStr +
+           L"</authentication>\n<encryption>" + encStr +
+           L"</encryption>\n<useOneX>false</useOneX>\n</authEncryption>\n";
     if (!open) {
         xml += L"<sharedKey>\n<keyType>passPhrase</keyType>\n<protected>false</protected>\n<keyMaterial>" +
                XmlEscape(key) + L"</keyMaterial>\n</sharedKey>\n";
@@ -1005,7 +1029,7 @@ void MonitorTick() {
         }
         bool internet = InterfaceHasInternet(guid);
         g_attemptSsid.clear();
-        g_failCooldown.erase(curSsid);
+        if (!curSsid.empty()) g_failCooldown.erase(curSsid);
         if (internet) {
             g_noInternetSince = 0;
             wstring label = curSsid.empty() ? L"Wi-Fi" : curSsid;
@@ -1024,7 +1048,7 @@ void MonitorTick() {
                 // connected for 45s without internet: drop it and let the next
                 // priority network take over
                 WlanDisconnect(g_wlan, &guid, nullptr);
-                g_failCooldown[curSsid] = now + 120000;
+                if (!curSsid.empty()) g_failCooldown[curSsid] = now + 120000;
                 g_noInternetSince = 0;
                 g_lastConnectedSsid.clear();
             }
@@ -1074,7 +1098,9 @@ void DoConnectSelected() {
     g_pwdResult.clear();
     if (DialogBoxW(g_hInst, MAKEINTRESOURCEW(IDD_PASSWORD), g_hMain, PasswordProc) == IDOK) {
         wstring err;
-        if (SetProfileXml(BuildProfileXml(n.ssid, g_pwdResult, false, false), err)) {
+        bool saved = SetProfileXml(BuildProfileXml(n.ssid, g_pwdResult, false, false, n.auth), err);
+        ClearSecret(g_pwdResult);
+        if (saved) {
             AddToPriority(n.ssid);
             ConnectProfile(n.ssid, n.ssid, false);
         } else {
@@ -1091,7 +1117,9 @@ void DoHiddenNetwork() {
         return;
     }
     wstring err;
-    if (!SetProfileXml(BuildProfileXml(g_hidden.ssid, g_hidden.password, true, g_hidden.open), err)) {
+    bool saved = SetProfileXml(BuildProfileXml(g_hidden.ssid, g_hidden.password, true, g_hidden.open), err);
+    ClearSecret(g_hidden.password);
+    if (!saved) {
         SetDlgItemTextW(g_hMain, IDC_STATUS, (L"Failed to save profile: " + err).c_str());
         return;
     }
@@ -1128,7 +1156,9 @@ void CtxConnect(const AvailNet& n) {
             return;
     }
     wstring err;
-    if (!SetProfileXml(BuildProfileXml(n.ssid, open ? L"" : g_pwdResult, false, open), err)) {
+    bool saved = SetProfileXml(BuildProfileXml(n.ssid, open ? L"" : g_pwdResult, false, open, n.auth), err);
+    ClearSecret(g_pwdResult);
+    if (!saved) {
         SetDlgItemTextW(g_hMain, IDC_STATUS, (L"Failed to save profile: " + err).c_str());
         return;
     }
@@ -1472,14 +1502,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     g_hInst = hInst;
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool comInit = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
 
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
     Gdiplus::GdiplusStartupInput gdiInput;
     ULONG_PTR gdiToken = 0;
-    Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr);
+    bool gdiInit = (Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr) == Gdiplus::Ok);
 
     int smallIcon = GetSystemMetrics(SM_CXSMICON);
     g_iconAvail = LoadPngIcon(IDR_PNG_AVAILABLE, smallIcon);
@@ -1522,7 +1552,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     if (g_iconConn) DestroyIcon(g_iconConn);
     if (g_iconDisc) DestroyIcon(g_iconDisc);
     // g_iconWin may be a shared resource handle (LoadIcon): do not destroy it
-    Gdiplus::GdiplusShutdown(gdiToken);
-    CoUninitialize();
+    if (gdiInit) Gdiplus::GdiplusShutdown(gdiToken);
+    if (comInit) CoUninitialize();
     return 0;
 }
