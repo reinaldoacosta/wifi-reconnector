@@ -1,0 +1,8 @@
+# Build artifacts
+build/
+*.o
+*.exe
+
+# Raw/scratch image assets in root (compiled icons live in icons/)
+/*.png
+/*.webp
